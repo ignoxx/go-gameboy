@@ -10,9 +10,14 @@ func (mb *MemoryBus) ReadByte(address uint16) uint8 {
 	return mb.memory[address]
 }
 
+func (mb *MemoryBus) WriteByte(address uint16, value uint8) {
+	mb.memory[address] = value
+}
+
 type CPU struct {
 	register Register
 	pc       uint16
+	sp       uint16
 	bus      MemoryBus
 }
 
@@ -88,6 +93,16 @@ func (c *CPU) Execute(instruction Instruction) {
 		c.executeJR(instruction)
 	case InstJPI:
 		c.executeJPI()
+	case InstLD:
+		c.executeLD(instruction)
+	case InstPUSH:
+		c.executePUSH(instruction)
+	case InstPOP:
+		c.executePOP(instruction)
+	case InstCALL:
+		c.executeCALL(instruction)
+	case InstRET:
+		c.executeRET(instruction)
 
 	default:
 		panic("Unknown instruction")
@@ -886,4 +901,229 @@ func (c *CPU) executeJR(instruction Instruction) {
 
 func (c *CPU) executeJPI() {
 	c.pc = c.register.getHL()
+}
+
+func (c *CPU) readNextByte() uint8 {
+	return c.bus.ReadByte(c.pc + 1)
+}
+
+func (c *CPU) readNextWord() uint16 {
+	low := uint16(c.bus.ReadByte(c.pc + 1))
+	high := uint16(c.bus.ReadByte(c.pc + 2))
+	return (high << 8) | low
+}
+
+func (c *CPU) executeLD(instruction Instruction) {
+	switch instruction.LoadType {
+	case LoadByte:
+		sourceValue := c.getLoadSourceValue(instruction.LoadSource)
+		c.setLoadTargetValue(instruction.LoadTarget, sourceValue)
+	case LoadWord:
+		value := c.readNextWord()
+		switch instruction.LoadTarget {
+		case LoadTargetBC:
+			c.register.setBC(value)
+		case LoadTargetDE:
+			c.register.setDE(value)
+		case LoadTargetHL:
+			c.register.setHL(value)
+		case LoadTargetD16:
+			c.sp = value
+		}
+	case LoadAFromIndirect:
+		address := c.getIndirectAddressFromSource(instruction.LoadSource)
+		c.register.a = c.bus.ReadByte(address)
+	case LoadIndirectFromA:
+		address := c.getIndirectAddress(instruction.LoadTarget)
+		c.bus.WriteByte(address, c.register.a)
+	case LoadAFromByteAddress:
+		address := uint16(0xFF00) + uint16(c.readNextByte())
+		c.register.a = c.bus.ReadByte(address)
+	case LoadByteAddressFromA:
+		address := uint16(0xFF00) + uint16(c.readNextByte())
+		c.bus.WriteByte(address, c.register.a)
+	}
+}
+
+func (c *CPU) getLoadSourceValue(source LoadSource) uint8 {
+	switch source {
+	case LoadSourceA:
+		return c.register.a
+	case LoadSourceB:
+		return c.register.b
+	case LoadSourceC:
+		return c.register.c
+	case LoadSourceD:
+		return c.register.d
+	case LoadSourceE:
+		return c.register.e
+	case LoadSourceH:
+		return c.register.h
+	case LoadSourceL:
+		return c.register.l
+	case LoadSourceD8:
+		return c.readNextByte()
+	case LoadSourceHLI:
+		addr := c.register.getHL()
+		value := c.bus.ReadByte(addr)
+		c.register.setHL(addr + 1)
+		return value
+	case LoadSourceHLD:
+		addr := c.register.getHL()
+		value := c.bus.ReadByte(addr)
+		c.register.setHL(addr - 1)
+		return value
+	default:
+		panic("TODO: implement other sources")
+	}
+}
+
+func (c *CPU) setLoadTargetValue(target LoadTarget, value uint8) {
+	switch target {
+	case LoadTargetA:
+		c.register.a = value
+	case LoadTargetB:
+		c.register.b = value
+	case LoadTargetC:
+		c.register.c = value
+	case LoadTargetD:
+		c.register.d = value
+	case LoadTargetE:
+		c.register.e = value
+	case LoadTargetH:
+		c.register.h = value
+	case LoadTargetL:
+		c.register.l = value
+	case LoadTargetHLI:
+		addr := c.register.getHL()
+		c.bus.WriteByte(addr, value)
+		c.register.setHL(addr + 1)
+	case LoadTargetHLD:
+		addr := c.register.getHL()
+		c.bus.WriteByte(addr, value)
+		c.register.setHL(addr - 1)
+	default:
+		panic("TODO: implement other targets")
+	}
+}
+
+func (c *CPU) getIndirectAddress(target LoadTarget) uint16 {
+	switch target {
+	case LoadTargetBC:
+		return c.register.getBC()
+	case LoadTargetDE:
+		return c.register.getDE()
+	case LoadTargetHL:
+		return c.register.getHL()
+	default:
+		panic("TODO: implement other indirect addresses")
+	}
+}
+
+func (c *CPU) getIndirectAddressFromSource(source LoadSource) uint16 {
+	switch source {
+	case LoadSourceBC:
+		return c.register.getBC()
+	case LoadSourceDE:
+		return c.register.getDE()
+	case LoadSourceHL:
+		return c.register.getHL()
+	default:
+		panic("TODO: implement other indirect addresses")
+	}
+}
+
+func (c *CPU) executePUSH(instruction Instruction) {
+	value := c.getStackValue(instruction.Stack)
+	c.push(value)
+}
+
+func (c *CPU) executePOP(instruction Instruction) {
+	result := c.pop()
+	c.setStackValue(instruction.Stack, result)
+}
+
+func (c *CPU) getStackValue(target StackTarget) uint16 {
+	switch target {
+	case StackTargetBC:
+		return c.register.getBC()
+	case StackTargetDE:
+		return c.register.getDE()
+	case StackTargetHL:
+		return c.register.getHL()
+	case StackTargetAF:
+		return c.register.getAF()
+	default:
+		panic("TODO: support more stack targets")
+	}
+}
+
+func (c *CPU) setStackValue(target StackTarget, value uint16) {
+	switch target {
+	case StackTargetBC:
+		c.register.setBC(value)
+	case StackTargetDE:
+		c.register.setDE(value)
+	case StackTargetHL:
+		c.register.setHL(value)
+	case StackTargetAF:
+		c.register.setAF(value)
+	default:
+		panic("TODO: support more stack targets")
+	}
+}
+
+func (c *CPU) push(value uint16) {
+	c.sp = c.sp - 1
+	c.bus.WriteByte(c.sp, uint8((value&0xFF00)>>8))
+
+	c.sp = c.sp - 1
+	c.bus.WriteByte(c.sp, uint8(value&0xFF))
+}
+
+func (c *CPU) pop() uint16 {
+	lsb := uint16(c.bus.ReadByte(c.sp))
+	c.sp = c.sp + 1
+
+	msb := uint16(c.bus.ReadByte(c.sp))
+	c.sp = c.sp + 1
+
+	return (msb << 8) | lsb
+}
+
+func (c *CPU) executeCALL(instruction Instruction) {
+	shouldJump := c.getJumpCondition(instruction.Jump)
+	nextPC := c.pc + 3
+	if shouldJump {
+		c.push(nextPC)
+		c.pc = c.readNextWord()
+	} else {
+		c.pc = nextPC
+	}
+}
+
+func (c *CPU) executeRET(instruction Instruction) {
+	shouldJump := c.getJumpCondition(instruction.Jump)
+	if shouldJump {
+		c.pc = c.pop()
+	} else {
+		c.pc = c.pc + 1
+	}
+}
+
+func (c *CPU) getJumpCondition(jump JumpTest) bool {
+	switch jump {
+	case JumpNotZero:
+		return !c.register.f.zero
+	case JumpZero:
+		return c.register.f.zero
+	case JumpNotCarry:
+		return !c.register.f.carry
+	case JumpCarry:
+		return c.register.f.carry
+	case JumpAlways:
+		return true
+	default:
+		return false
+	}
 }

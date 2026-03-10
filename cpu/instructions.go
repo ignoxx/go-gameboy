@@ -35,6 +35,11 @@ const (
 	InstJP
 	InstJR
 	InstJPI
+	InstLD
+	InstPUSH
+	InstPOP
+	InstCALL
+	InstRET
 )
 
 type ArithmeticTarget uint8
@@ -55,12 +60,73 @@ const (
 	TargetHLI
 )
 
+type LoadType uint8
+
+const (
+	LoadByte LoadType = iota
+	LoadWord
+	LoadAFromIndirect
+	LoadIndirectFromA
+	LoadAFromByteAddress
+	LoadByteAddressFromA
+)
+
+type LoadTarget uint8
+
+const (
+	LoadTargetA LoadTarget = iota
+	LoadTargetB
+	LoadTargetC
+	LoadTargetD
+	LoadTargetE
+	LoadTargetH
+	LoadTargetL
+	LoadTargetHLI
+	LoadTargetHLD
+	LoadTargetBC
+	LoadTargetDE
+	LoadTargetHL
+	LoadTargetD16
+)
+
+type LoadSource uint8
+
+const (
+	LoadSourceA LoadSource = iota
+	LoadSourceB
+	LoadSourceC
+	LoadSourceD
+	LoadSourceE
+	LoadSourceH
+	LoadSourceL
+	LoadSourceHLI
+	LoadSourceHLD
+	LoadSourceD8
+	LoadSourceD16
+	LoadSourceBC
+	LoadSourceDE
+	LoadSourceHL
+)
+
+type StackTarget uint8
+
+const (
+	StackTargetBC StackTarget = iota
+	StackTargetDE
+	StackTargetHL
+	StackTargetAF
+)
+
 type Instruction struct {
-	Type   InstructionType
-	Target ArithmeticTarget
-	Jump   JumpTest
-	Bit    uint8
-	Length uint16
+	Type       InstructionType
+	Target     ArithmeticTarget
+	Jump       JumpTest
+	Bit        uint8
+	Length     uint16
+	LoadType   LoadType
+	LoadTarget LoadTarget
+	LoadSource LoadSource
+	Stack      StackTarget
 }
 
 type JumpTest uint8
@@ -286,6 +352,115 @@ func InstructionFromByte(b byte) Instruction {
 
 	case 0xE9:
 		return Instruction{Type: InstJPI, Length: 1}
+
+	case 0x01:
+		return Instruction{Type: InstLD, LoadType: LoadWord, LoadTarget: LoadTargetBC, Length: 3}
+	case 0x11:
+		return Instruction{Type: InstLD, LoadType: LoadWord, LoadTarget: LoadTargetDE, Length: 3}
+	case 0x21:
+		return Instruction{Type: InstLD, LoadType: LoadWord, LoadTarget: LoadTargetHL, Length: 3}
+	case 0x31:
+		return Instruction{Type: InstLD, LoadType: LoadWord, LoadTarget: LoadTargetD16, Length: 3}
+
+	case 0x12:
+		return Instruction{Type: InstLD, LoadType: LoadIndirectFromA, LoadTarget: LoadTargetDE, Length: 1}
+	case 0x22:
+		return Instruction{Type: InstLD, LoadType: LoadIndirectFromA, LoadTarget: LoadTargetHLI, Length: 1}
+	case 0x32:
+		return Instruction{Type: InstLD, LoadType: LoadIndirectFromA, LoadTarget: LoadTargetHLD, Length: 1}
+
+	case 0x0A:
+		return Instruction{Type: InstLD, LoadType: LoadAFromIndirect, LoadSource: LoadSourceBC, Length: 1}
+	case 0x1A:
+		return Instruction{Type: InstLD, LoadType: LoadAFromIndirect, LoadSource: LoadSourceDE, Length: 1}
+	case 0x2A:
+		return Instruction{Type: InstLD, LoadType: LoadAFromIndirect, LoadSource: LoadSourceHLI, Length: 1}
+	case 0x3A:
+		return Instruction{Type: InstLD, LoadType: LoadAFromIndirect, LoadSource: LoadSourceHLD, Length: 1}
+
+	case 0xE0:
+		return Instruction{Type: InstLD, LoadType: LoadByteAddressFromA, Length: 2}
+	case 0xF0:
+		return Instruction{Type: InstLD, LoadType: LoadAFromByteAddress, Length: 2}
+	case 0xEA:
+		return Instruction{Type: InstLD, LoadType: LoadIndirectFromA, LoadTarget: LoadTargetD16, Length: 3}
+	case 0xFA:
+		return Instruction{Type: InstLD, LoadType: LoadAFromIndirect, LoadSource: LoadSourceD16, Length: 3}
+
+	case 0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x47:
+		targets := []LoadTarget{LoadTargetB, LoadTargetC, LoadTargetD, LoadTargetE, LoadTargetH, LoadTargetL, LoadTargetA}
+		return Instruction{Type: InstLD, LoadType: LoadByte, LoadTarget: targets[b-0x40], LoadSource: LoadSourceB, Length: 1}
+	case 0x48, 0x49, 0x4A, 0x4B, 0x4C, 0x4D, 0x4F:
+		targets := []LoadTarget{LoadTargetB, LoadTargetC, LoadTargetD, LoadTargetE, LoadTargetH, LoadTargetL, LoadTargetA}
+		return Instruction{Type: InstLD, LoadType: LoadByte, LoadTarget: targets[b-0x48], LoadSource: LoadSourceC, Length: 1}
+	case 0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x57:
+		targets := []LoadTarget{LoadTargetB, LoadTargetC, LoadTargetD, LoadTargetE, LoadTargetH, LoadTargetL, LoadTargetA}
+		return Instruction{Type: InstLD, LoadType: LoadByte, LoadTarget: targets[b-0x50], LoadSource: LoadSourceD, Length: 1}
+	case 0x58, 0x59, 0x5A, 0x5B, 0x5C, 0x5D, 0x5F:
+		targets := []LoadTarget{LoadTargetB, LoadTargetC, LoadTargetD, LoadTargetE, LoadTargetH, LoadTargetL, LoadTargetA}
+		return Instruction{Type: InstLD, LoadType: LoadByte, LoadTarget: targets[b-0x58], LoadSource: LoadSourceE, Length: 1}
+	case 0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x67:
+		targets := []LoadTarget{LoadTargetB, LoadTargetC, LoadTargetD, LoadTargetE, LoadTargetH, LoadTargetL, LoadTargetA}
+		return Instruction{Type: InstLD, LoadType: LoadByte, LoadTarget: targets[b-0x60], LoadSource: LoadSourceH, Length: 1}
+	case 0x68, 0x69, 0x6A, 0x6B, 0x6C, 0x6D, 0x6F:
+		targets := []LoadTarget{LoadTargetB, LoadTargetC, LoadTargetD, LoadTargetE, LoadTargetH, LoadTargetL, LoadTargetA}
+		return Instruction{Type: InstLD, LoadType: LoadByte, LoadTarget: targets[b-0x68], LoadSource: LoadSourceL, Length: 1}
+	case 0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x77:
+		targets := []LoadTarget{LoadTargetB, LoadTargetC, LoadTargetD, LoadTargetE, LoadTargetH, LoadTargetL, LoadTargetA}
+		return Instruction{Type: InstLD, LoadType: LoadByte, LoadTarget: targets[b-0x70], LoadSource: LoadSourceHLI, Length: 1}
+	case 0x78, 0x79, 0x7A, 0x7B, 0x7C, 0x7D, 0x7F:
+		targets := []LoadTarget{LoadTargetB, LoadTargetC, LoadTargetD, LoadTargetE, LoadTargetH, LoadTargetL, LoadTargetA}
+		return Instruction{Type: InstLD, LoadType: LoadByte, LoadTarget: targets[b-0x78], LoadSource: LoadSourceA, Length: 1}
+
+	case 0x06, 0x0E, 0x16, 0x1E, 0x26, 0x2E:
+		targets := []LoadTarget{LoadTargetB, LoadTargetC, LoadTargetD, LoadTargetE, LoadTargetH, LoadTargetL}
+		return Instruction{Type: InstLD, LoadType: LoadByte, LoadTarget: targets[(b-0x06)/8], LoadSource: LoadSourceD8, Length: 2}
+
+	case 0x36:
+		return Instruction{Type: InstLD, LoadType: LoadByte, LoadTarget: LoadTargetHLI, LoadSource: LoadSourceD8, Length: 2}
+
+	case 0x33:
+		return Instruction{Type: InstInc, Target: TargetHLI, Length: 1}
+
+	case 0xC5:
+		return Instruction{Type: InstPUSH, Stack: StackTargetBC, Length: 1}
+	case 0xD5:
+		return Instruction{Type: InstPUSH, Stack: StackTargetDE, Length: 1}
+	case 0xE5:
+		return Instruction{Type: InstPUSH, Stack: StackTargetHL, Length: 1}
+	case 0xF5:
+		return Instruction{Type: InstPUSH, Stack: StackTargetAF, Length: 1}
+
+	case 0xC1:
+		return Instruction{Type: InstPOP, Stack: StackTargetBC, Length: 1}
+	case 0xD1:
+		return Instruction{Type: InstPOP, Stack: StackTargetDE, Length: 1}
+	case 0xE1:
+		return Instruction{Type: InstPOP, Stack: StackTargetHL, Length: 1}
+	case 0xF1:
+		return Instruction{Type: InstPOP, Stack: StackTargetAF, Length: 1}
+
+	case 0xCD:
+		return Instruction{Type: InstCALL, Jump: JumpAlways, Length: 3}
+	case 0xC4:
+		return Instruction{Type: InstCALL, Jump: JumpNotZero, Length: 3}
+	case 0xCC:
+		return Instruction{Type: InstCALL, Jump: JumpZero, Length: 3}
+	case 0xD4:
+		return Instruction{Type: InstCALL, Jump: JumpNotCarry, Length: 3}
+	case 0xDC:
+		return Instruction{Type: InstCALL, Jump: JumpCarry, Length: 3}
+
+	case 0xC9:
+		return Instruction{Type: InstRET, Jump: JumpAlways, Length: 1}
+	case 0xC0:
+		return Instruction{Type: InstRET, Jump: JumpNotZero, Length: 1}
+	case 0xC8:
+		return Instruction{Type: InstRET, Jump: JumpZero, Length: 1}
+	case 0xD0:
+		return Instruction{Type: InstRET, Jump: JumpNotCarry, Length: 1}
+	case 0xD8:
+		return Instruction{Type: InstRET, Jump: JumpCarry, Length: 1}
 
 	default:
 		panic("Unknown instruction")
