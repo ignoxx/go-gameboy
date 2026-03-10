@@ -82,6 +82,12 @@ func (c *CPU) Execute(instruction Instruction) {
 		c.executeSla(instruction)
 	case InstSwap:
 		c.executeSwap(instruction)
+	case InstJP:
+		c.executeJP(instruction)
+	case InstJR:
+		c.executeJR(instruction)
+	case InstJPI:
+		c.executeJPI()
 
 	default:
 		panic("Unknown instruction")
@@ -833,4 +839,51 @@ func (c *CPU) swap(value uint8) uint8 {
 	c.register.f.halfCarry = false
 	c.register.f.carry = false
 	return result
+}
+
+func (c *CPU) executeJP(instruction Instruction) {
+	shouldJump := false
+	switch instruction.Jump {
+	case JumpNotZero:
+		shouldJump = !c.register.f.zero
+	case JumpZero:
+		shouldJump = c.register.f.zero
+	case JumpNotCarry:
+		shouldJump = !c.register.f.carry
+	case JumpCarry:
+		shouldJump = c.register.f.carry
+	case JumpAlways:
+		shouldJump = true
+	}
+
+	if shouldJump {
+		low := uint16(c.bus.ReadByte(c.pc + 1))
+		high := uint16(c.bus.ReadByte(c.pc + 2))
+		c.pc = (high << 8) | low
+	}
+}
+
+func (c *CPU) executeJR(instruction Instruction) {
+	shouldJump := false
+	switch instruction.Jump {
+	case JumpNotZero:
+		shouldJump = !c.register.f.zero
+	case JumpZero:
+		shouldJump = c.register.f.zero
+	case JumpNotCarry:
+		shouldJump = !c.register.f.carry
+	case JumpCarry:
+		shouldJump = c.register.f.carry
+	case JumpAlways:
+		shouldJump = true
+	}
+
+	if shouldJump {
+		offset := int8(c.bus.ReadByte(c.pc + 1))
+		c.pc = uint16(int32(c.pc) + int32(offset) + 2)
+	}
+}
+
+func (c *CPU) executeJPI() {
+	c.pc = c.register.getHL()
 }

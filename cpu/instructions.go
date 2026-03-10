@@ -32,6 +32,9 @@ const (
 	InstSra
 	InstSla
 	InstSwap
+	InstJP
+	InstJR
+	InstJPI
 )
 
 type ArithmeticTarget uint8
@@ -55,9 +58,20 @@ const (
 type Instruction struct {
 	Type   InstructionType
 	Target ArithmeticTarget
+	Jump   JumpTest
 	Bit    uint8
 	Length uint16
 }
+
+type JumpTest uint8
+
+const (
+	JumpNotZero JumpTest = iota
+	JumpZero
+	JumpNotCarry
+	JumpCarry
+	JumpAlways
+)
 
 func InstructionFromByte(b byte) Instruction {
 	switch b {
@@ -247,6 +261,31 @@ func InstructionFromByte(b byte) Instruction {
 		return Instruction{Type: InstRla, Length: 1}
 	case 0x1F:
 		return Instruction{Type: InstRra, Length: 1}
+
+	case 0xC3:
+		return Instruction{Type: InstJP, Jump: JumpAlways, Length: 3}
+	case 0xC2:
+		return Instruction{Type: InstJP, Jump: JumpNotZero, Length: 3}
+	case 0xCA:
+		return Instruction{Type: InstJP, Jump: JumpZero, Length: 3}
+	case 0xD2:
+		return Instruction{Type: InstJP, Jump: JumpNotCarry, Length: 3}
+	case 0xDA:
+		return Instruction{Type: InstJP, Jump: JumpCarry, Length: 3}
+
+	case 0x18:
+		return Instruction{Type: InstJR, Jump: JumpAlways, Length: 2}
+	case 0x20:
+		return Instruction{Type: InstJR, Jump: JumpNotZero, Length: 2}
+	case 0x28:
+		return Instruction{Type: InstJR, Jump: JumpZero, Length: 2}
+	case 0x30:
+		return Instruction{Type: InstJR, Jump: JumpNotCarry, Length: 2}
+	case 0x38:
+		return Instruction{Type: InstJR, Jump: JumpCarry, Length: 2}
+
+	case 0xE9:
+		return Instruction{Type: InstJPI, Length: 1}
 
 	default:
 		panic("Unknown instruction")
