@@ -19,9 +19,13 @@ type CPU struct {
 	pc       uint16
 	sp       uint16
 	bus      MemoryBus
+	isHalted bool
 }
 
 func (c *CPU) Step() {
+	if c.isHalted {
+		return
+	}
 	instructionByte := c.bus.ReadByte(c.pc)
 	i := DecodeInstruction(instructionByte)
 	c.Execute(i)
@@ -103,6 +107,10 @@ func (c *CPU) Execute(instruction Instruction) {
 		c.executeCALL(instruction)
 	case InstRET:
 		c.executeRET(instruction)
+	case InstNOP:
+		c.executeNOP()
+	case InstHALT:
+		c.executeHALT()
 
 	default:
 		panic("Unknown instruction")
@@ -1126,4 +1134,11 @@ func (c *CPU) getJumpCondition(jump JumpTest) bool {
 	default:
 		return false
 	}
+}
+
+func (c *CPU) executeNOP() {
+}
+
+func (c *CPU) executeHALT() {
+	c.isHalted = true
 }

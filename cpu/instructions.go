@@ -40,6 +40,8 @@ const (
 	InstPOP
 	InstCALL
 	InstRET
+	InstNOP
+	InstHALT
 )
 
 type ArithmeticTarget uint8
@@ -141,6 +143,10 @@ const (
 
 func InstructionFromByte(b byte) Instruction {
 	switch b {
+	case 0x00:
+		return Instruction{Type: InstNOP, Length: 1}
+	case 0x76:
+		return Instruction{Type: InstHALT, Length: 1}
 	case 0x02:
 		return Instruction{Type: InstAddHL, Target: TargetBC, Length: 1}
 	case 0x13:
