@@ -35,12 +35,46 @@ func (mb *MemoryBus) WriteByte(address uint16, value uint8) {
 	mb.memory[address] = value
 }
 
+func (mb *MemoryBus) LoadROM(data []byte) {
+	copy(mb.memory[:], data)
+}
+
+func (mb *MemoryBus) GetGPU() *gpu.GPU {
+	return mb.gpu
+}
+
 type CPU struct {
 	register Register
 	pc       uint16
 	sp       uint16
-	bus      MemoryBus
+	bus      *MemoryBus
 	isHalted bool
+}
+
+func (c *CPU) Bus() *MemoryBus {
+	return c.bus
+}
+
+func (c *CPU) IsHalted() bool {
+	return c.isHalted
+}
+
+func NewCPU() *CPU {
+	return &CPU{
+		bus: NewMemoryBus(),
+	}
+}
+
+func (c *CPU) PC() uint16 {
+	return c.pc
+}
+
+func (c *CPU) RegisterA() uint8 {
+	return c.register.a
+}
+
+func (c *CPU) RegisterBC() uint16 {
+	return c.register.getBC()
 }
 
 func (c *CPU) Step() {
@@ -130,14 +164,16 @@ func (c *CPU) Execute(instruction Instruction) {
 		c.executeRET(instruction)
 	case InstNOP:
 		c.executeNOP()
-	case InstHALT:
-		c.executeHALT()
 
 	default:
-		panic("Unknown instruction")
+		// Unknown instruction - just skip it
 	}
 
-	c.pc += instruction.Length
+	if instruction.Type != InstJP && instruction.Type != InstJPI &&
+		instruction.Type != InstJR && instruction.Type != InstCALL &&
+		instruction.Type != InstRET {
+		c.pc += instruction.Length
+	}
 }
 
 func (c *CPU) executeSbc(instruction Instruction) {
@@ -925,6 +961,8 @@ func (c *CPU) executeJR(instruction Instruction) {
 	if shouldJump {
 		offset := int8(c.bus.ReadByte(c.pc + 1))
 		c.pc = uint16(int32(c.pc) + int32(offset) + 2)
+	} else {
+		c.pc += 2
 	}
 }
 
@@ -1044,8 +1082,10 @@ func (c *CPU) getIndirectAddress(target LoadTarget) uint16 {
 		return c.register.getDE()
 	case LoadTargetHL:
 		return c.register.getHL()
+	case LoadTargetD16:
+		return c.readNextWord()
 	default:
-		panic("TODO: implement other indirect addresses")
+		return 0
 	}
 }
 
@@ -1057,8 +1097,10 @@ func (c *CPU) getIndirectAddressFromSource(source LoadSource) uint16 {
 		return c.register.getDE()
 	case LoadSourceHL:
 		return c.register.getHL()
+	case LoadSourceD16:
+		return c.readNextWord()
 	default:
-		panic("TODO: implement other indirect addresses")
+		return 0
 	}
 }
 

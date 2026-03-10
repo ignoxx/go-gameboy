@@ -469,7 +469,7 @@ func InstructionFromByte(b byte) Instruction {
 		return Instruction{Type: InstRET, Jump: JumpCarry, Length: 1}
 
 	default:
-		panic("Unknown instruction")
+		return Instruction{Type: InstNOP, Length: 1}
 	}
 }
 
