@@ -1,7 +1,25 @@
 package cpu
 
+const MemorySize = 64 * 1024
+
+type MemoryBus struct {
+	memory [MemorySize]uint8
+}
+
+func (mb *MemoryBus) ReadByte(address uint16) uint8 {
+	return mb.memory[address]
+}
+
 type CPU struct {
 	register Register
+	pc       uint16
+	bus      MemoryBus
+}
+
+func (c *CPU) Step() {
+	instructionByte := c.bus.ReadByte(c.pc)
+	i := DecodeInstruction(instructionByte)
+	c.Execute(i)
 }
 
 func (c *CPU) Execute(instruction Instruction) {
@@ -68,6 +86,8 @@ func (c *CPU) Execute(instruction Instruction) {
 	default:
 		panic("Unknown instruction")
 	}
+
+	c.pc += instruction.Length
 }
 
 func (c *CPU) executeSbc(instruction Instruction) {
@@ -220,6 +240,7 @@ func (c *CPU) addHL(value uint16) uint16 {
 	newValue := uint16(sum)
 	didOverflow := sum > 0xFFFF
 
+	// TODO: we might not need to set the zero flag, test it.
 	c.register.f.zero = newValue == 0
 	c.register.f.subtract = false
 	c.register.f.carry = didOverflow
