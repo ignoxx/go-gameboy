@@ -1,16 +1,37 @@
 package cpu
 
+import "github.com/ignoxx/go-gameboy/gpu"
+
 const MemorySize = 64 * 1024
+
+const (
+	VRAM_BEGIN = 0x8000
+	VRAM_END   = 0x9FFF
+)
 
 type MemoryBus struct {
 	memory [MemorySize]uint8
+	gpu    *gpu.GPU
+}
+
+func NewMemoryBus() *MemoryBus {
+	return &MemoryBus{
+		gpu: gpu.NewGPU(),
+	}
 }
 
 func (mb *MemoryBus) ReadByte(address uint16) uint8 {
+	if address >= VRAM_BEGIN && address <= VRAM_END {
+		return mb.gpu.ReadVRAM(address)
+	}
 	return mb.memory[address]
 }
 
 func (mb *MemoryBus) WriteByte(address uint16, value uint8) {
+	if address >= VRAM_BEGIN && address <= VRAM_END {
+		mb.gpu.WriteVRAM(address, value)
+		return
+	}
 	mb.memory[address] = value
 }
 
