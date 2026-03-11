@@ -42,6 +42,8 @@ const (
 	InstRET
 	InstNOP
 	InstHALT
+	InstDI
+	InstEI
 )
 
 type ArithmeticTarget uint8
@@ -60,6 +62,7 @@ const (
 	TargetHL
 
 	TargetHLI
+	TargetD8
 )
 
 type LoadType uint8
@@ -149,6 +152,8 @@ func InstructionFromByte(b byte) Instruction {
 		return Instruction{Type: InstHALT, Length: 1}
 	case 0x02:
 		return Instruction{Type: InstAddHL, Target: TargetBC, Length: 1}
+	case 0x03:
+		return Instruction{Type: InstInc, Target: TargetBC, Length: 1}
 	case 0x13:
 		return Instruction{Type: InstInc, Target: TargetDE, Length: 1}
 
@@ -237,6 +242,9 @@ func InstructionFromByte(b byte) Instruction {
 	case 0xA7:
 		return Instruction{Type: InstAnd, Target: TargetA, Length: 1}
 
+	case 0xE6:
+		return Instruction{Type: InstAnd, Target: TargetD8, Length: 2}
+
 	case 0xA8:
 		return Instruction{Type: InstXor, Target: TargetB, Length: 1}
 	case 0xA9:
@@ -300,6 +308,8 @@ func InstructionFromByte(b byte) Instruction {
 		return Instruction{Type: InstInc, Target: TargetH, Length: 1}
 	case 0x2C:
 		return Instruction{Type: InstInc, Target: TargetL, Length: 1}
+	case 0x23:
+		return Instruction{Type: InstInc, Target: TargetHLI, Length: 1}
 	case 0x34:
 		return Instruction{Type: InstInc, Target: TargetHL, Length: 1}
 
@@ -393,40 +403,76 @@ func InstructionFromByte(b byte) Instruction {
 	case 0xFA:
 		return Instruction{Type: InstLD, LoadType: LoadAFromIndirect, LoadSource: LoadSourceD16, Length: 3}
 
-	case 0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x47:
-		targets := []LoadTarget{LoadTargetB, LoadTargetC, LoadTargetD, LoadTargetE, LoadTargetH, LoadTargetL, LoadTargetA}
+	// LD B, r (0x40-0x47, skips 0x46 which is LD B, (HL))
+	case 0x40, 0x41, 0x42, 0x43, 0x44, 0x45:
+		targets := []LoadTarget{LoadTargetB, LoadTargetC, LoadTargetD, LoadTargetE, LoadTargetH, LoadTargetL}
 		return Instruction{Type: InstLD, LoadType: LoadByte, LoadTarget: targets[b-0x40], LoadSource: LoadSourceB, Length: 1}
-	case 0x48, 0x49, 0x4A, 0x4B, 0x4C, 0x4D, 0x4F:
-		targets := []LoadTarget{LoadTargetB, LoadTargetC, LoadTargetD, LoadTargetE, LoadTargetH, LoadTargetL, LoadTargetA}
+	case 0x47:
+		return Instruction{Type: InstLD, LoadType: LoadByte, LoadTarget: LoadTargetB, LoadSource: LoadSourceA, Length: 1}
+	// LD C, r (0x48-0x4F, skips 0x4E which is LD C, (HL))
+	case 0x48, 0x49, 0x4A, 0x4B, 0x4C, 0x4D:
+		targets := []LoadTarget{LoadTargetB, LoadTargetC, LoadTargetD, LoadTargetE, LoadTargetH, LoadTargetL}
 		return Instruction{Type: InstLD, LoadType: LoadByte, LoadTarget: targets[b-0x48], LoadSource: LoadSourceC, Length: 1}
-	case 0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x57:
-		targets := []LoadTarget{LoadTargetB, LoadTargetC, LoadTargetD, LoadTargetE, LoadTargetH, LoadTargetL, LoadTargetA}
+	case 0x4F:
+		return Instruction{Type: InstLD, LoadType: LoadByte, LoadTarget: LoadTargetC, LoadSource: LoadSourceA, Length: 1}
+	// LD D, r (0x50-0x57, skips 0x56 which is LD D, (HL))
+	case 0x50, 0x51, 0x52, 0x53, 0x54, 0x55:
+		targets := []LoadTarget{LoadTargetB, LoadTargetC, LoadTargetD, LoadTargetE, LoadTargetH, LoadTargetL}
 		return Instruction{Type: InstLD, LoadType: LoadByte, LoadTarget: targets[b-0x50], LoadSource: LoadSourceD, Length: 1}
-	case 0x58, 0x59, 0x5A, 0x5B, 0x5C, 0x5D, 0x5F:
-		targets := []LoadTarget{LoadTargetB, LoadTargetC, LoadTargetD, LoadTargetE, LoadTargetH, LoadTargetL, LoadTargetA}
+	case 0x57:
+		return Instruction{Type: InstLD, LoadType: LoadByte, LoadTarget: LoadTargetD, LoadSource: LoadSourceA, Length: 1}
+	// LD E, r (0x58-0x5F, skips 0x5E which is LD E, (HL))
+	case 0x58, 0x59, 0x5A, 0x5B, 0x5C, 0x5D:
+		targets := []LoadTarget{LoadTargetB, LoadTargetC, LoadTargetD, LoadTargetE, LoadTargetH, LoadTargetL}
 		return Instruction{Type: InstLD, LoadType: LoadByte, LoadTarget: targets[b-0x58], LoadSource: LoadSourceE, Length: 1}
-	case 0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x67:
-		targets := []LoadTarget{LoadTargetB, LoadTargetC, LoadTargetD, LoadTargetE, LoadTargetH, LoadTargetL, LoadTargetA}
+	case 0x5F:
+		return Instruction{Type: InstLD, LoadType: LoadByte, LoadTarget: LoadTargetE, LoadSource: LoadSourceA, Length: 1}
+	// LD H, r (0x60-0x67, skips 0x66 which is LD H, (HL))
+	case 0x60, 0x61, 0x62, 0x63, 0x64, 0x65:
+		targets := []LoadTarget{LoadTargetB, LoadTargetC, LoadTargetD, LoadTargetE, LoadTargetH, LoadTargetL}
 		return Instruction{Type: InstLD, LoadType: LoadByte, LoadTarget: targets[b-0x60], LoadSource: LoadSourceH, Length: 1}
-	case 0x68, 0x69, 0x6A, 0x6B, 0x6C, 0x6D, 0x6F:
-		targets := []LoadTarget{LoadTargetB, LoadTargetC, LoadTargetD, LoadTargetE, LoadTargetH, LoadTargetL, LoadTargetA}
+	case 0x67:
+		return Instruction{Type: InstLD, LoadType: LoadByte, LoadTarget: LoadTargetH, LoadSource: LoadSourceA, Length: 1}
+	// LD L, r (0x68-0x6F, skips 0x6E which is LD L, (HL))
+	case 0x68, 0x69, 0x6A, 0x6B, 0x6C, 0x6D:
+		targets := []LoadTarget{LoadTargetB, LoadTargetC, LoadTargetD, LoadTargetE, LoadTargetH, LoadTargetL}
 		return Instruction{Type: InstLD, LoadType: LoadByte, LoadTarget: targets[b-0x68], LoadSource: LoadSourceL, Length: 1}
-	case 0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x77:
-		targets := []LoadTarget{LoadTargetB, LoadTargetC, LoadTargetD, LoadTargetE, LoadTargetH, LoadTargetL, LoadTargetA}
+	case 0x6F:
+		return Instruction{Type: InstLD, LoadType: LoadByte, LoadTarget: LoadTargetL, LoadSource: LoadSourceA, Length: 1}
+	// LD (HL), r (0x70-0x77, skips 0x76 which is HALT)
+	case 0x70, 0x71, 0x72, 0x73, 0x74, 0x75:
+		targets := []LoadTarget{LoadTargetB, LoadTargetC, LoadTargetD, LoadTargetE, LoadTargetH, LoadTargetL}
 		return Instruction{Type: InstLD, LoadType: LoadByte, LoadTarget: targets[b-0x70], LoadSource: LoadSourceHLI, Length: 1}
-	case 0x78, 0x79, 0x7A, 0x7B, 0x7C, 0x7D, 0x7F:
-		targets := []LoadTarget{LoadTargetB, LoadTargetC, LoadTargetD, LoadTargetE, LoadTargetH, LoadTargetL, LoadTargetA}
-		return Instruction{Type: InstLD, LoadType: LoadByte, LoadTarget: targets[b-0x78], LoadSource: LoadSourceA, Length: 1}
+	case 0x77:
+		return Instruction{Type: InstLD, LoadType: LoadByte, LoadTarget: LoadTargetA, LoadSource: LoadSourceHLI, Length: 1}
+	case 0x78, 0x79, 0x7A, 0x7B, 0x7C, 0x7D:
+		sources := []LoadSource{LoadSourceB, LoadSourceC, LoadSourceD, LoadSourceE, LoadSourceH, LoadSourceL}
+		return Instruction{Type: InstLD, LoadType: LoadByte, LoadTarget: LoadTargetA, LoadSource: sources[b-0x78], Length: 1}
+	case 0x7F:
+		return Instruction{Type: InstLD, LoadType: LoadByte, LoadTarget: LoadTargetA, LoadSource: LoadSourceA, Length: 1}
 
 	case 0x06, 0x0E, 0x16, 0x1E, 0x26, 0x2E:
 		targets := []LoadTarget{LoadTargetB, LoadTargetC, LoadTargetD, LoadTargetE, LoadTargetH, LoadTargetL}
 		return Instruction{Type: InstLD, LoadType: LoadByte, LoadTarget: targets[(b-0x06)/8], LoadSource: LoadSourceD8, Length: 2}
+
+	case 0x3E:
+		return Instruction{Type: InstLD, LoadType: LoadByte, LoadTarget: LoadTargetA, LoadSource: LoadSourceD8, Length: 2}
 
 	case 0x36:
 		return Instruction{Type: InstLD, LoadType: LoadByte, LoadTarget: LoadTargetHLI, LoadSource: LoadSourceD8, Length: 2}
 
 	case 0x33:
 		return Instruction{Type: InstInc, Target: TargetHLI, Length: 1}
+
+	// DEC rr (16-bit decrement)
+	case 0x0B:
+		return Instruction{Type: InstDec, Target: TargetBC, Length: 1}
+	case 0x1B:
+		return Instruction{Type: InstDec, Target: TargetDE, Length: 1}
+	case 0x2B:
+		return Instruction{Type: InstDec, Target: TargetHLI, Length: 1}
+	case 0x3B:
+		return Instruction{Type: InstDec, Target: TargetHLI, Length: 1}
 
 	case 0xC5:
 		return Instruction{Type: InstPUSH, Stack: StackTargetBC, Length: 1}
@@ -467,6 +513,12 @@ func InstructionFromByte(b byte) Instruction {
 		return Instruction{Type: InstRET, Jump: JumpNotCarry, Length: 1}
 	case 0xD8:
 		return Instruction{Type: InstRET, Jump: JumpCarry, Length: 1}
+	case 0xF3:
+		return Instruction{Type: InstDI, Length: 1}
+	case 0xFB:
+		return Instruction{Type: InstEI, Length: 1}
+	case 0xFE:
+		return Instruction{Type: InstCp, Target: TargetD8, Length: 2}
 
 	default:
 		return Instruction{Type: InstNOP, Length: 1}
@@ -477,8 +529,25 @@ func InstructionFromByteCB(b byte) Instruction {
 	register := (b >> 3) & 0x07
 	bit := b & 0x07
 
-	targets := []ArithmeticTarget{TargetB, TargetC, TargetD, TargetE, TargetH, TargetL, TargetA}
-	target := targets[register]
+	var target ArithmeticTarget
+	switch register {
+	case 0:
+		target = TargetB
+	case 1:
+		target = TargetC
+	case 2:
+		target = TargetD
+	case 3:
+		target = TargetE
+	case 4:
+		target = TargetH
+	case 5:
+		target = TargetL
+	case 6:
+		target = TargetHL // (HL) - memory at HL address
+	case 7:
+		target = TargetA
+	}
 
 	switch {
 	case b <= 0x07:

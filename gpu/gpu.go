@@ -1,5 +1,7 @@
 package gpu
 
+import "fmt"
+
 const (
 	SCREEN_WIDTH  = 160
 	SCREEN_HEIGHT = 144
@@ -24,8 +26,10 @@ var GameBoyColors = [4]uint32{
 }
 
 type GPU struct {
-	vram    [VRAM_SIZE]uint8
-	tileSet [NUM_TILES]Tile
+	vram         [VRAM_SIZE]uint8
+	tileSet      [NUM_TILES]Tile
+	totalWrites  uint32 // Total VRAM writes for debugging
+	tilesWritten uint32 // Number of non-empty tiles
 }
 
 func NewGPU() *GPU {
@@ -33,7 +37,49 @@ func NewGPU() *GPU {
 	for i := range NUM_TILES {
 		g.tileSet[i] = EmptyTile()
 	}
+	// Load boot ROM tiles (Nintendo logo and system tiles)
+	bootROM := NewBootROM()
+	bootROM.LoadTiles(g)
 	return g
+}
+
+func (g *GPU) preloadDebugTiles() {
+	// Create a checkerboard pattern for tile 0 - use pixels 1 and 2
+	for y := 0; y < 8; y++ {
+		for x := 0; x < 8; x++ {
+			if (x+y)%2 == 0 {
+				g.tileSet[0][y][x] = TilePixelTwo // light color
+			} else {
+				g.tileSet[0][y][x] = TilePixelOne // medium color
+			}
+		}
+	}
+
+	// Create a filled tile for tile 1 - use pixel value 3
+	for y := 0; y < 8; y++ {
+		for x := 0; x < 8; x++ {
+			g.tileSet[1][y][x] = TilePixelThree // darkest
+		}
+	}
+
+	// Create a gradient tile for tile 2 - use all 4 values
+	for y := 0; y < 8; y++ {
+		for x := 0; x < 8; x++ {
+			g.tileSet[2][y][x] = TilePixelValue((x + y) % 4)
+		}
+	}
+
+	// Pre-fill the tilemap (0x9800-0x9BFF) with tile indices 0, 1, 2 to show the tiles
+	for i := 0; i < 32*32; i++ {
+		tileIndex := (i / 32) % 3 // Cycle through tiles 0, 1, 2
+		g.vram[0x1800+uint16(i)] = uint8(tileIndex)
+	}
+
+	// Also pre-fill tilemap 1 (0x9C00-0x9FFF)
+	for i := 0; i < 32*32; i++ {
+		tileIndex := ((i + 1) / 32) % 3 // Offset the pattern
+		g.vram[0x1C00+uint16(i)] = uint8(tileIndex)
+	}
 }
 
 func (g *GPU) ReadVRAM(address uint16) uint8 {
@@ -44,6 +90,11 @@ func (g *GPU) ReadVRAM(address uint16) uint8 {
 func (g *GPU) WriteVRAM(address uint16, value uint8) {
 	addr := address - VRAM_BEGIN
 	g.vram[addr] = value
+	g.totalWrites++
+
+	// Debug disabled
+	_ = addr
+	_ = fmt.Sprintf
 
 	if addr >= 0x1800 {
 		return
@@ -124,25 +175,77 @@ func (g *GPU) ReadVRAMByte(address uint16) uint8 {
 	return 0
 }
 
-func (g *GPU) RenderBackground() []byte {
+func (g *GPU) GetDebugStats() (totalWrites uint32, tilesWithData int) {
+	tilesWithData = 0
+	for i := 0; i < NUM_TILES; i++ {
+		hasData := false
+		for y := 0; y < 8 && !hasData; y++ {
+			for x := 0; x < 8 && !hasData; x++ {
+				if g.tileSet[i][y][x] != TilePixelZero {
+					hasData = true
+				}
+			}
+		}
+		if hasData {
+			tilesWithData++
+		}
+	}
+	return g.totalWrites, tilesWithData
+}
+
+func (g *GPU) RenderBackground(lcdc, scx, scy uint8) []byte {
 	pixels := make([]byte, SCREEN_WIDTH*SCREEN_HEIGHT*4)
+
+	// If LCD is off, return blank screen
+	if lcdc&0x80 == 0 {
+		return pixels
+	}
 
 	tileMapWidth := 32
 
+	// Determine which tilemap to use (0x9800 or 0x9C00)
+	// LCDC bit 3: BG Tile Map Display Select (0=0x9800, 1=0x9C00)
+	tileMapStart := uint16(0x9800)
+	if lcdc&0x08 != 0 {
+		tileMapStart = 0x9C00
+	}
+
+	// Determine which tile data to use (0x8000 or 0x8800)
+	// LCDC bit 4: BG & Window Tile Data Select (0=0x8800, 1=0x8000)
+	// If using 0x8800, tile indices are signed (-128 to 127)
+	useSignedTiles := lcdc&0x10 == 0
+
 	for screenY := 0; screenY < SCREEN_HEIGHT; screenY++ {
 		for screenX := 0; screenX < SCREEN_WIDTH; screenX++ {
-			tileX := screenX / TILE_SIZE
-			tileY := screenY / TILE_SIZE
-			pixelX := screenX % TILE_SIZE
-			pixelY := screenY % TILE_SIZE
+			// Apply scrolling
+			bgX := (screenX + int(scx)) % 256
+			bgY := (screenY + int(scy)) % 256
+
+			tileX := bgX / TILE_SIZE
+			tileY := bgY / TILE_SIZE
+			pixelX := bgX % TILE_SIZE
+			pixelY := bgY % TILE_SIZE
 
 			tileIndex := tileY*tileMapWidth + tileX
 
-			tileDataAddress := VRAM_BEGIN + uint16(tileIndex)
+			// Read tile number from tilemap
+			tileDataAddress := tileMapStart + uint16(tileIndex)
 			tileValue := g.ReadVRAMByte(tileDataAddress)
 
-			tileIndexSigned := int8(tileValue)
-			actualTileIndex := uint8(tileIndexSigned) + 128
+			// Convert tile value to tile set index
+			var actualTileIndex uint16
+			if useSignedTiles {
+				tileIndexSigned := int8(tileValue)
+				actualTileIndex = uint16(int16(tileIndexSigned) + 256)
+			} else {
+				actualTileIndex = uint16(tileValue)
+			}
+
+			// Debug output for first few pixels - DISABLED
+			// if debugCount < 5 {
+			// 	fmt.Printf("Pixel (%d,%d): tileValue=0x%02X actualTileIndex=%d\n", screenX, screenY, tileValue, actualTileIndex)
+			// 	debugCount++
+			// }
 
 			tile := g.tileSet[actualTileIndex]
 			pixelVal := tile[pixelY][pixelX]

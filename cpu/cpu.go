@@ -10,19 +10,33 @@ const (
 )
 
 type MemoryBus struct {
-	memory [MemorySize]uint8
-	gpu    *gpu.GPU
+	memory   [MemorySize]uint8
+	gpu      *gpu.GPU
+	hardware *Hardware
 }
 
 func NewMemoryBus() *MemoryBus {
 	return &MemoryBus{
-		gpu: gpu.NewGPU(),
+		gpu:      gpu.NewGPU(),
+		hardware: NewHardware(),
 	}
 }
 
 func (mb *MemoryBus) ReadByte(address uint16) uint8 {
 	if address >= VRAM_BEGIN && address <= VRAM_END {
 		return mb.gpu.ReadVRAM(address)
+	}
+	// OAM (Object Attribute Memory) at 0xFE00-0xFE9F
+	if address >= 0xFE00 && address < 0xFEA0 {
+		return mb.memory[address]
+	}
+	// Unusable memory at 0xFEA0-0xFEFF
+	if address >= 0xFEA0 && address < 0xFF00 {
+		return 0xFF
+	}
+	// Hardware registers are at 0xFF00-0xFF7F and 0xFFFF
+	if (address >= 0xFF00 && address <= 0xFF7F) || address == 0xFFFF {
+		return mb.hardware.Read(address)
 	}
 	return mb.memory[address]
 }
@@ -32,7 +46,34 @@ func (mb *MemoryBus) WriteByte(address uint16, value uint8) {
 		mb.gpu.WriteVRAM(address, value)
 		return
 	}
+	// OAM (Object Attribute Memory) at 0xFE00-0xFE9F
+	if address >= 0xFE00 && address < 0xFEA0 {
+		mb.memory[address] = value
+		return
+	}
+	// Unusable memory at 0xFEA0-0xFEFF - writes are ignored
+	if address >= 0xFEA0 && address < 0xFF00 {
+		return
+	}
+	// Hardware registers
+	if (address >= 0xFF00 && address <= 0xFF7F) || address == 0xFFFF {
+		mb.hardware.Write(address, value)
+		// Handle DMA transfer
+		if address == 0xFF46 {
+			mb.doDMATransfer(value)
+		}
+		return
+	}
 	mb.memory[address] = value
+}
+
+// doDMATransfer performs a DMA transfer from source address to OAM
+// DMA transfers 160 bytes from (value << 8) to OAM (0xFE00-0xFE9F)
+func (mb *MemoryBus) doDMATransfer(value uint8) {
+	source := uint16(value) << 8 // Source address is value * 0x100
+	for i := uint16(0); i < 0xA0; i++ {
+		mb.memory[0xFE00+i] = mb.ReadByte(source + i)
+	}
 }
 
 func (mb *MemoryBus) LoadROM(data []byte) {
@@ -43,12 +84,17 @@ func (mb *MemoryBus) GetGPU() *gpu.GPU {
 	return mb.gpu
 }
 
+func (mb *MemoryBus) GetHardware() *Hardware {
+	return mb.hardware
+}
+
 type CPU struct {
-	register Register
-	pc       uint16
-	sp       uint16
-	bus      *MemoryBus
-	isHalted bool
+	register          Register
+	pc                uint16
+	sp                uint16
+	bus               *MemoryBus
+	isHalted          bool
+	interruptsEnabled bool // IME - Interrupt Master Enable
 }
 
 func (c *CPU) Bus() *MemoryBus {
@@ -60,13 +106,31 @@ func (c *CPU) IsHalted() bool {
 }
 
 func NewCPU() *CPU {
-	return &CPU{
-		bus: NewMemoryBus(),
+	cpu := &CPU{
+		bus:               NewMemoryBus(),
+		pc:                0x0100, // Game Boy ROM entry point
+		sp:                0xFFFE, // Initial stack pointer
+		interruptsEnabled: false,  // Interrupts start disabled
 	}
+	// Initialize registers to post-boot values (DMG mode)
+	// These are the values after the boot ROM runs
+	cpu.register.a = 0x01
+	cpu.register.f = FlagRegister{zero: true, subtract: false, halfCarry: true, carry: true} // 0xB0
+	cpu.register.b = 0x00
+	cpu.register.c = 0x00
+	cpu.register.d = 0xFF
+	cpu.register.e = 0x56
+	cpu.register.h = 0x00
+	cpu.register.l = 0x0D
+	return cpu
 }
 
 func (c *CPU) PC() uint16 {
 	return c.pc
+}
+
+func (c *CPU) SP() uint16 {
+	return c.sp
 }
 
 func (c *CPU) RegisterA() uint8 {
@@ -77,96 +141,204 @@ func (c *CPU) RegisterBC() uint16 {
 	return c.register.getBC()
 }
 
-func (c *CPU) Step() {
-	if c.isHalted {
-		return
+// Step executes one instruction and returns cycles consumed
+func (c *CPU) Step() int {
+	// Check for interrupts first
+	if c.interruptsEnabled {
+		if vector, ok := c.bus.hardware.CheckInterrupts(); ok {
+			c.interruptsEnabled = false
+			c.push(c.pc)
+			c.pc = vector
+			return 5 // Interrupt takes 5 cycles
+		}
 	}
+
 	instructionByte := c.bus.ReadByte(c.pc)
-	i := DecodeInstruction(instructionByte)
-	c.Execute(i)
+
+	var i Instruction
+	if instructionByte == 0xCB {
+		cbByte := c.bus.ReadByte(c.pc + 1)
+		i = InstructionFromByteCB(cbByte)
+	} else {
+		i = InstructionFromByte(instructionByte)
+	}
+
+	// Execute and get actual cycle count
+	cycles := c.Execute(i)
+
+	return cycles
 }
 
-func (c *CPU) Execute(instruction Instruction) {
+// getInstructionCycles returns the cycle count for an instruction
+func (c *CPU) getInstructionCycles(i Instruction) int {
+	// Default cycle counts based on instruction type
+	switch i.Type {
+	case InstNOP:
+		return 1
+	case InstHALT:
+		return 1
+	case InstDI, InstEI:
+		return 1
+	case InstJP:
+		if i.Jump == JumpAlways {
+			return 4
+		}
+		return 4 // Conditional takes 4 when taken, 3 when not - we'll use 4 for simplicity
+	case InstJR:
+		return 3 // JR takes 3 cycles when jumping, 2 when not
+	case InstCALL:
+		return 6 // CALL takes 6 cycles
+	case InstRET:
+		return 4 // RET takes 4 cycles
+	case InstPUSH:
+		return 4 // PUSH takes 4 cycles
+	case InstPOP:
+		return 3 // POP takes 3 cycles
+	case InstLD:
+		switch i.LoadType {
+		case LoadWord:
+			return 3 // LD rr,nn takes 3
+		case LoadAFromIndirect:
+			return 2 // LD A,(rr) takes 2
+		case LoadIndirectFromA:
+			return 2 // LD (rr),A takes 2
+		case LoadAFromByteAddress:
+			return 3 // LDH A,(n) takes 3
+		case LoadByteAddressFromA:
+			return 3 // LDH (n),A takes 3
+		default:
+			return 1
+		}
+	case InstInc, InstDec:
+		// 16-bit INC/DEC take 2 cycles
+		if i.Target == TargetBC || i.Target == TargetDE || i.Target == TargetHL || i.Target == TargetHLI {
+			return 2
+		}
+		if i.Target == TargetHL {
+			return 3 // INC/DEC (HL) takes 3
+		}
+		return 1 // Register INC/DEC takes 1
+	case InstAdd, InstSub, InstAnd, InstOr, InstXor:
+		if i.Target == TargetHL {
+			return 2 // Operations on (HL) take 2
+		}
+		return 1 // Register operations take 1
+	case InstCp:
+		if i.Target == TargetD8 {
+			return 2 // CP d8 takes 2 cycles
+		}
+		if i.Target == TargetHL {
+			return 2 // CP (HL) takes 2 cycles
+		}
+		return 1 // CP r takes 1 cycle
+	default:
+		return 1
+	}
+}
+
+// StepCycles runs the CPU for a specific number of cycles
+// Returns actual cycles consumed
+func (c *CPU) StepCycles(minCycles int) int {
+	// Execute one instruction and get actual cycles
+	cycles := c.Step()
+
+	// Update hardware timers
+	c.bus.hardware.Update(cycles)
+
+	// Update LCD
+	c.bus.hardware.UpdateLCD(cycles)
+
+	return cycles
+}
+
+func (c *CPU) Execute(instruction Instruction) int {
+	cycles := 0
 	switch instruction.Type {
 	case InstAdd:
-		c.executeAdd(instruction)
+		cycles = c.executeAdd(instruction)
 	case InstAddHL:
-		c.executeAddHL(instruction)
+		cycles = c.executeAddHL(instruction)
 	case InstAdc:
-		c.executeAdc(instruction)
+		cycles = c.executeAdc(instruction)
 	case InstSub:
-		c.executeSub(instruction)
+		cycles = c.executeSub(instruction)
 	case InstSbc:
-		c.executeSbc(instruction)
+		cycles = c.executeSbc(instruction)
 	case InstAnd:
-		c.executeAnd(instruction)
+		cycles = c.executeAnd(instruction)
 	case InstOr:
-		c.executeOr(instruction)
+		cycles = c.executeOr(instruction)
 	case InstXor:
-		c.executeXor(instruction)
+		cycles = c.executeXor(instruction)
 	case InstCp:
-		c.executeCp(instruction)
+		cycles = c.executeCp(instruction)
 	case InstInc:
-		c.executeInc(instruction)
+		cycles = c.executeInc(instruction)
 	case InstDec:
-		c.executeDec(instruction)
+		cycles = c.executeDec(instruction)
 	case InstCcf:
-		c.executeCcf()
+		cycles = c.executeCcf()
 	case InstScf:
-		c.executeScf()
+		cycles = c.executeScf()
 	case InstRra:
-		c.executeRra()
+		cycles = c.executeRra()
 	case InstRla:
-		c.executeRla()
+		cycles = c.executeRla()
 	case InstRrca:
-		c.executeRrca()
+		cycles = c.executeRrca()
 	case InstRrla:
-		c.executeRrla()
+		cycles = c.executeRrla()
 	case InstCpl:
-		c.executeCpl()
+		cycles = c.executeCpl()
 	case InstBit:
-		c.executeBit(instruction)
+		cycles = c.executeBit(instruction)
 	case InstSet:
-		c.executeSet(instruction)
+		cycles = c.executeSet(instruction)
 	case InstRes:
-		c.executeRes(instruction)
+		cycles = c.executeRes(instruction)
 	case InstSrl:
-		c.executeSrl(instruction)
+		cycles = c.executeSrl(instruction)
 	case InstRr:
-		c.executeRr(instruction)
+		cycles = c.executeRr(instruction)
 	case InstRl:
-		c.executeRl(instruction)
+		cycles = c.executeRl(instruction)
 	case InstRrc:
-		c.executeRrc(instruction)
+		cycles = c.executeRrc(instruction)
 	case InstRlc:
-		c.executeRlc(instruction)
+		cycles = c.executeRlc(instruction)
 	case InstSra:
-		c.executeSra(instruction)
+		cycles = c.executeSra(instruction)
 	case InstSla:
-		c.executeSla(instruction)
+		cycles = c.executeSla(instruction)
 	case InstSwap:
-		c.executeSwap(instruction)
+		cycles = c.executeSwap(instruction)
 	case InstJP:
-		c.executeJP(instruction)
+		cycles = c.executeJP(instruction)
 	case InstJR:
-		c.executeJR(instruction)
+		cycles = c.executeJR(instruction)
 	case InstJPI:
-		c.executeJPI()
+		cycles = c.executeJPI()
 	case InstLD:
-		c.executeLD(instruction)
+		cycles = c.executeLD(instruction)
 	case InstPUSH:
-		c.executePUSH(instruction)
+		cycles = c.executePUSH(instruction)
 	case InstPOP:
-		c.executePOP(instruction)
+		cycles = c.executePOP(instruction)
 	case InstCALL:
-		c.executeCALL(instruction)
+		cycles = c.executeCALL(instruction)
 	case InstRET:
-		c.executeRET(instruction)
+		cycles = c.executeRET(instruction)
 	case InstNOP:
-		c.executeNOP()
-
+		cycles = c.executeNOP()
+	case InstHALT:
+		cycles = c.executeHALT()
+	case InstDI:
+		cycles = c.executeDI()
+	case InstEI:
+		cycles = c.executeEI()
 	default:
 		// Unknown instruction - just skip it
+		cycles = 1
 	}
 
 	if instruction.Type != InstJP && instruction.Type != InstJPI &&
@@ -174,9 +346,11 @@ func (c *CPU) Execute(instruction Instruction) {
 		instruction.Type != InstRET {
 		c.pc += instruction.Length
 	}
+
+	return cycles
 }
 
-func (c *CPU) executeSbc(instruction Instruction) {
+func (c *CPU) executeSbc(instruction Instruction) int {
 	switch instruction.Target {
 	case TargetA:
 		c.register.a = c.sbc(c.register.a)
@@ -192,12 +366,22 @@ func (c *CPU) executeSbc(instruction Instruction) {
 		c.register.a = c.sbc(c.register.h)
 	case TargetL:
 		c.register.a = c.sbc(c.register.l)
+	case TargetHL:
+		c.register.a = c.sbc(c.bus.ReadByte(c.register.getHL()))
+	case TargetD8:
+		c.register.a = c.sbc(c.readNextByte())
 	default:
 		panic("Unknown target")
 	}
+	// Calculate cycles based on target
+	cycles := 1
+	if instruction.Target == TargetHL || instruction.Target == TargetD8 {
+		cycles = 2
+	}
+	return cycles
 }
 
-func (c *CPU) executeSub(instruction Instruction) {
+func (c *CPU) executeSub(instruction Instruction) int {
 	switch instruction.Target {
 	case TargetA:
 		c.register.a = c.sub(c.register.a)
@@ -213,13 +397,22 @@ func (c *CPU) executeSub(instruction Instruction) {
 		c.register.a = c.sub(c.register.h)
 	case TargetL:
 		c.register.a = c.sub(c.register.l)
+	case TargetHL:
+		c.register.a = c.sub(c.bus.ReadByte(c.register.getHL()))
+	case TargetD8:
+		c.register.a = c.sub(c.readNextByte())
 	default:
 		panic("Unknown target")
-
 	}
+	// Calculate cycles based on target
+	cycles := 1
+	if instruction.Target == TargetHL || instruction.Target == TargetD8 {
+		cycles = 2
+	}
+	return cycles
 }
 
-func (c *CPU) executeAdc(instruction Instruction) {
+func (c *CPU) executeAdc(instruction Instruction) int {
 	switch instruction.Target {
 	case TargetA:
 		c.register.a = c.adc(c.register.a)
@@ -235,10 +428,22 @@ func (c *CPU) executeAdc(instruction Instruction) {
 		c.register.a = c.adc(c.register.h)
 	case TargetL:
 		c.register.a = c.adc(c.register.l)
+	case TargetHL:
+		c.register.a = c.adc(c.bus.ReadByte(c.register.getHL()))
+	case TargetD8:
+		c.register.a = c.adc(c.readNextByte())
+	default:
+		panic("Unknown target")
 	}
+	// Calculate cycles based on target
+	cycles := 1
+	if instruction.Target == TargetHL || instruction.Target == TargetD8 {
+		cycles = 2
+	}
+	return cycles
 }
 
-func (c *CPU) executeAddHL(instruction Instruction) {
+func (c *CPU) executeAddHL(instruction Instruction) int {
 	switch instruction.Target {
 	case TargetBC:
 		c.register.setHL(c.addHL(c.register.getBC()))
@@ -250,9 +455,10 @@ func (c *CPU) executeAddHL(instruction Instruction) {
 		panic("Unknown target")
 
 	}
+	return 2
 }
 
-func (c *CPU) executeAdd(instruction Instruction) {
+func (c *CPU) executeAdd(instruction Instruction) int {
 	switch instruction.Target {
 	case TargetA:
 		c.register.a = c.add(c.register.a)
@@ -268,10 +474,20 @@ func (c *CPU) executeAdd(instruction Instruction) {
 		c.register.a = c.add(c.register.h)
 	case TargetL:
 		c.register.a = c.add(c.register.l)
+	case TargetHL:
+		c.register.a = c.add(c.bus.ReadByte(c.register.getHL()))
+	case TargetD8:
+		c.register.a = c.add(c.readNextByte())
 	default:
 		panic("Unknown target")
 
 	}
+	// Calculate cycles based on target
+	cycles := 1
+	if instruction.Target == TargetHL || instruction.Target == TargetD8 {
+		cycles = 2
+	}
+	return cycles
 }
 
 func (c *CPU) sbc(value uint8) uint8 {
@@ -352,7 +568,7 @@ func (c *CPU) add(value uint8) uint8 {
 	return newValue
 }
 
-func (c *CPU) executeAnd(instruction Instruction) {
+func (c *CPU) executeAnd(instruction Instruction) int {
 	switch instruction.Target {
 	case TargetA:
 		c.register.a = c.and(c.register.a)
@@ -368,12 +584,22 @@ func (c *CPU) executeAnd(instruction Instruction) {
 		c.register.a = c.and(c.register.h)
 	case TargetL:
 		c.register.a = c.and(c.register.l)
+	case TargetHL:
+		c.register.a = c.and(c.bus.ReadByte(c.register.getHL()))
+	case TargetD8:
+		c.register.a = c.and(c.readNextByte())
 	default:
 		panic("Unknown target")
 	}
+	// Calculate cycles based on target
+	cycles := 1
+	if instruction.Target == TargetHL || instruction.Target == TargetD8 {
+		cycles = 2
+	}
+	return cycles
 }
 
-func (c *CPU) executeOr(instruction Instruction) {
+func (c *CPU) executeOr(instruction Instruction) int {
 	switch instruction.Target {
 	case TargetA:
 		c.register.a = c.or(c.register.a)
@@ -389,12 +615,22 @@ func (c *CPU) executeOr(instruction Instruction) {
 		c.register.a = c.or(c.register.h)
 	case TargetL:
 		c.register.a = c.or(c.register.l)
+	case TargetHL:
+		c.register.a = c.or(c.bus.ReadByte(c.register.getHL()))
+	case TargetD8:
+		c.register.a = c.or(c.readNextByte())
 	default:
 		panic("Unknown target")
 	}
+	// Calculate cycles based on target
+	cycles := 1
+	if instruction.Target == TargetHL || instruction.Target == TargetD8 {
+		cycles = 2
+	}
+	return cycles
 }
 
-func (c *CPU) executeXor(instruction Instruction) {
+func (c *CPU) executeXor(instruction Instruction) int {
 	switch instruction.Target {
 	case TargetA:
 		c.register.a = c.xor(c.register.a)
@@ -410,12 +646,22 @@ func (c *CPU) executeXor(instruction Instruction) {
 		c.register.a = c.xor(c.register.h)
 	case TargetL:
 		c.register.a = c.xor(c.register.l)
+	case TargetHL:
+		c.register.a = c.xor(c.bus.ReadByte(c.register.getHL()))
+	case TargetD8:
+		c.register.a = c.xor(c.readNextByte())
 	default:
 		panic("Unknown target")
 	}
+	// Calculate cycles based on target
+	cycles := 1
+	if instruction.Target == TargetHL || instruction.Target == TargetD8 {
+		cycles = 2
+	}
+	return cycles
 }
 
-func (c *CPU) executeCp(instruction Instruction) {
+func (c *CPU) executeCp(instruction Instruction) int {
 	switch instruction.Target {
 	case TargetA:
 		c.cp(c.register.a)
@@ -431,66 +677,120 @@ func (c *CPU) executeCp(instruction Instruction) {
 		c.cp(c.register.h)
 	case TargetL:
 		c.cp(c.register.l)
+	case TargetD8:
+		c.cp(c.readNextByte())
+	case TargetHL:
+		c.cp(c.bus.ReadByte(c.register.getHL()))
 	default:
 		panic("Unknown target")
 	}
+	// Calculate cycles based on target
+	cycles := 1
+	if instruction.Target == TargetHL || instruction.Target == TargetD8 {
+		cycles = 2
+	}
+	return cycles
 }
 
-func (c *CPU) executeInc(instruction Instruction) {
+func (c *CPU) executeInc(instruction Instruction) int {
 	switch instruction.Target {
 	case TargetA:
 		c.register.a = c.inc(c.register.a)
+		return 1
 	case TargetB:
 		c.register.b = c.inc(c.register.b)
+		return 1
 	case TargetC:
 		c.register.c = c.inc(c.register.c)
+		return 1
 	case TargetD:
 		c.register.d = c.inc(c.register.d)
+		return 1
 	case TargetE:
 		c.register.e = c.inc(c.register.e)
+		return 1
 	case TargetH:
 		c.register.h = c.inc(c.register.h)
+		return 1
 	case TargetL:
 		c.register.l = c.inc(c.register.l)
+		return 1
+	case TargetHL:
+		hl := c.register.getHL()
+		c.bus.WriteByte(hl, c.inc(c.bus.ReadByte(hl)))
+		return 3
+	// 16-bit increment
+	case TargetBC:
+		c.register.setBC(c.register.getBC() + 1)
+		return 2
+	case TargetDE:
+		c.register.setDE(c.register.getDE() + 1)
+		return 2
+	case TargetHLI:
+		c.register.setHL(c.register.getHL() + 1)
+		return 2
 	default:
 		panic("Unknown target")
 	}
 }
 
-func (c *CPU) executeDec(instruction Instruction) {
+func (c *CPU) executeDec(instruction Instruction) int {
 	switch instruction.Target {
 	case TargetA:
 		c.register.a = c.dec(c.register.a)
+		return 1
 	case TargetB:
 		c.register.b = c.dec(c.register.b)
+		return 1
 	case TargetC:
 		c.register.c = c.dec(c.register.c)
+		return 1
 	case TargetD:
 		c.register.d = c.dec(c.register.d)
+		return 1
 	case TargetE:
 		c.register.e = c.dec(c.register.e)
+		return 1
 	case TargetH:
 		c.register.h = c.dec(c.register.h)
+		return 1
 	case TargetL:
 		c.register.l = c.dec(c.register.l)
+		return 1
+	case TargetHL:
+		hl := c.register.getHL()
+		c.bus.WriteByte(hl, c.dec(c.bus.ReadByte(hl)))
+		return 3
+	// 16-bit decrement
+	case TargetBC:
+		c.register.setBC(c.register.getBC() - 1)
+		return 2
+	case TargetDE:
+		c.register.setDE(c.register.getDE() - 1)
+		return 2
+	case TargetHLI:
+		c.sp-- // DEC SP
+		return 2
 	default:
 		panic("Unknown target")
 	}
 }
 
-func (c *CPU) executeCcf() {
+func (c *CPU) executeCcf() int {
 	c.register.f.subtract = false
 	c.register.f.halfCarry = false
 	c.register.f.carry = !c.register.f.carry
+	return 1
 }
 
-func (c *CPU) executeScf() {
+func (c *CPU) executeScf() int {
 	c.register.f.subtract = false
 	c.register.f.halfCarry = false
 	c.register.f.carry = true
+	return 1
 }
 
-func (c *CPU) executeRra() {
+func (c *CPU) executeRra() int {
 	oldCarry := c.register.f.carry
 	c.register.f.carry = (c.register.a & 0x01) != 0
 	c.register.a = (c.register.a >> 1)
@@ -500,9 +800,10 @@ func (c *CPU) executeRra() {
 	c.register.f.zero = false
 	c.register.f.subtract = false
 	c.register.f.halfCarry = false
+	return 1
 }
 
-func (c *CPU) executeRla() {
+func (c *CPU) executeRla() int {
 	oldCarry := c.register.f.carry
 	c.register.f.carry = (c.register.a & 0x80) != 0
 	c.register.a = (c.register.a << 1)
@@ -512,9 +813,10 @@ func (c *CPU) executeRla() {
 	c.register.f.zero = false
 	c.register.f.subtract = false
 	c.register.f.halfCarry = false
+	return 1
 }
 
-func (c *CPU) executeRrca() {
+func (c *CPU) executeRrca() int {
 	c.register.f.carry = (c.register.a & 0x01) != 0
 	c.register.a = (c.register.a >> 1)
 	if c.register.f.carry {
@@ -523,9 +825,10 @@ func (c *CPU) executeRrca() {
 	c.register.f.zero = false
 	c.register.f.subtract = false
 	c.register.f.halfCarry = false
+	return 1
 }
 
-func (c *CPU) executeRrla() {
+func (c *CPU) executeRrla() int {
 	c.register.f.carry = (c.register.a & 0x80) != 0
 	c.register.a = (c.register.a << 1)
 	if c.register.f.carry {
@@ -534,15 +837,17 @@ func (c *CPU) executeRrla() {
 	c.register.f.zero = false
 	c.register.f.subtract = false
 	c.register.f.halfCarry = false
+	return 1
 }
 
-func (c *CPU) executeCpl() {
+func (c *CPU) executeCpl() int {
 	c.register.a = ^c.register.a
 	c.register.f.subtract = true
 	c.register.f.halfCarry = true
+	return 1
 }
 
-func (c *CPU) executeBit(instruction Instruction) {
+func (c *CPU) executeBit(instruction Instruction) int {
 	bit := instruction.Bit
 	var value uint8
 	switch instruction.Target {
@@ -560,15 +865,18 @@ func (c *CPU) executeBit(instruction Instruction) {
 		value = c.register.h
 	case TargetL:
 		value = c.register.l
+	case TargetHL:
+		value = c.bus.ReadByte(c.register.getHL())
 	default:
 		panic("Unknown target")
 	}
 	c.register.f.zero = (value & (1 << bit)) == 0
 	c.register.f.subtract = false
 	c.register.f.halfCarry = true
+	return 2
 }
 
-func (c *CPU) executeSet(instruction Instruction) {
+func (c *CPU) executeSet(instruction Instruction) int {
 	bit := instruction.Bit
 	switch instruction.Target {
 	case TargetA:
@@ -585,12 +893,16 @@ func (c *CPU) executeSet(instruction Instruction) {
 		c.register.h |= (1 << bit)
 	case TargetL:
 		c.register.l |= (1 << bit)
+	case TargetHL:
+		hl := c.register.getHL()
+		c.bus.WriteByte(hl, c.bus.ReadByte(hl)|(1<<bit))
 	default:
 		panic("Unknown target")
 	}
+	return 2
 }
 
-func (c *CPU) executeRes(instruction Instruction) {
+func (c *CPU) executeRes(instruction Instruction) int {
 	bit := instruction.Bit
 	switch instruction.Target {
 	case TargetA:
@@ -607,12 +919,16 @@ func (c *CPU) executeRes(instruction Instruction) {
 		c.register.h &= ^(1 << bit)
 	case TargetL:
 		c.register.l &= ^(1 << bit)
+	case TargetHL:
+		hl := c.register.getHL()
+		c.bus.WriteByte(hl, c.bus.ReadByte(hl)&^(1<<bit))
 	default:
 		panic("Unknown target")
 	}
+	return 2
 }
 
-func (c *CPU) executeSrl(instruction Instruction) {
+func (c *CPU) executeSrl(instruction Instruction) int {
 	switch instruction.Target {
 	case TargetA:
 		c.register.a = c.srl(c.register.a)
@@ -628,54 +944,16 @@ func (c *CPU) executeSrl(instruction Instruction) {
 		c.register.h = c.srl(c.register.h)
 	case TargetL:
 		c.register.l = c.srl(c.register.l)
+	case TargetHL:
+		hl := c.register.getHL()
+		c.bus.WriteByte(hl, c.srl(c.bus.ReadByte(hl)))
 	default:
 		panic("Unknown target")
 	}
+	return 2
 }
 
-func (c *CPU) executeRr(instruction Instruction) {
-	switch instruction.Target {
-	case TargetA:
-		c.register.a = c.rr(c.register.a)
-	case TargetB:
-		c.register.b = c.rr(c.register.b)
-	case TargetC:
-		c.register.c = c.rr(c.register.c)
-	case TargetD:
-		c.register.d = c.rr(c.register.d)
-	case TargetE:
-		c.register.e = c.rr(c.register.e)
-	case TargetH:
-		c.register.h = c.rr(c.register.h)
-	case TargetL:
-		c.register.l = c.rr(c.register.l)
-	default:
-		panic("Unknown target")
-	}
-}
-
-func (c *CPU) executeRl(instruction Instruction) {
-	switch instruction.Target {
-	case TargetA:
-		c.register.a = c.rl(c.register.a)
-	case TargetB:
-		c.register.b = c.rl(c.register.b)
-	case TargetC:
-		c.register.c = c.rl(c.register.c)
-	case TargetD:
-		c.register.d = c.rl(c.register.d)
-	case TargetE:
-		c.register.e = c.rl(c.register.e)
-	case TargetH:
-		c.register.h = c.rl(c.register.h)
-	case TargetL:
-		c.register.l = c.rl(c.register.l)
-	default:
-		panic("Unknown target")
-	}
-}
-
-func (c *CPU) executeRrc(instruction Instruction) {
+func (c *CPU) executeRrc(instruction Instruction) int {
 	switch instruction.Target {
 	case TargetA:
 		c.register.a = c.rrc(c.register.a)
@@ -691,12 +969,16 @@ func (c *CPU) executeRrc(instruction Instruction) {
 		c.register.h = c.rrc(c.register.h)
 	case TargetL:
 		c.register.l = c.rrc(c.register.l)
+	case TargetHL:
+		hl := c.register.getHL()
+		c.bus.WriteByte(hl, c.rrc(c.bus.ReadByte(hl)))
 	default:
 		panic("Unknown target")
 	}
+	return 2
 }
 
-func (c *CPU) executeRlc(instruction Instruction) {
+func (c *CPU) executeRlc(instruction Instruction) int {
 	switch instruction.Target {
 	case TargetA:
 		c.register.a = c.rlc(c.register.a)
@@ -712,12 +994,66 @@ func (c *CPU) executeRlc(instruction Instruction) {
 		c.register.h = c.rlc(c.register.h)
 	case TargetL:
 		c.register.l = c.rlc(c.register.l)
+	case TargetHL:
+		hl := c.register.getHL()
+		c.bus.WriteByte(hl, c.rlc(c.bus.ReadByte(hl)))
 	default:
 		panic("Unknown target")
 	}
+	return 2
 }
 
-func (c *CPU) executeSra(instruction Instruction) {
+func (c *CPU) executeRr(instruction Instruction) int {
+	switch instruction.Target {
+	case TargetA:
+		c.register.a = c.rr(c.register.a)
+	case TargetB:
+		c.register.b = c.rr(c.register.b)
+	case TargetC:
+		c.register.c = c.rr(c.register.c)
+	case TargetD:
+		c.register.d = c.rr(c.register.d)
+	case TargetE:
+		c.register.e = c.rr(c.register.e)
+	case TargetH:
+		c.register.h = c.rr(c.register.h)
+	case TargetL:
+		c.register.l = c.rr(c.register.l)
+	case TargetHL:
+		hl := c.register.getHL()
+		c.bus.WriteByte(hl, c.rr(c.bus.ReadByte(hl)))
+	default:
+		panic("Unknown target")
+	}
+	return 2
+}
+
+func (c *CPU) executeRl(instruction Instruction) int {
+	switch instruction.Target {
+	case TargetA:
+		c.register.a = c.rl(c.register.a)
+	case TargetB:
+		c.register.b = c.rl(c.register.b)
+	case TargetC:
+		c.register.c = c.rl(c.register.c)
+	case TargetD:
+		c.register.d = c.rl(c.register.d)
+	case TargetE:
+		c.register.e = c.rl(c.register.e)
+	case TargetH:
+		c.register.h = c.rl(c.register.h)
+	case TargetL:
+		c.register.l = c.rl(c.register.l)
+	case TargetHL:
+		hl := c.register.getHL()
+		c.bus.WriteByte(hl, c.rl(c.bus.ReadByte(hl)))
+	default:
+		panic("Unknown target")
+	}
+	return 2
+}
+
+func (c *CPU) executeSra(instruction Instruction) int {
 	switch instruction.Target {
 	case TargetA:
 		c.register.a = c.sra(c.register.a)
@@ -733,12 +1069,16 @@ func (c *CPU) executeSra(instruction Instruction) {
 		c.register.h = c.sra(c.register.h)
 	case TargetL:
 		c.register.l = c.sra(c.register.l)
+	case TargetHL:
+		hl := c.register.getHL()
+		c.bus.WriteByte(hl, c.sra(c.bus.ReadByte(hl)))
 	default:
 		panic("Unknown target")
 	}
+	return 2
 }
 
-func (c *CPU) executeSla(instruction Instruction) {
+func (c *CPU) executeSla(instruction Instruction) int {
 	switch instruction.Target {
 	case TargetA:
 		c.register.a = c.sla(c.register.a)
@@ -754,12 +1094,16 @@ func (c *CPU) executeSla(instruction Instruction) {
 		c.register.h = c.sla(c.register.h)
 	case TargetL:
 		c.register.l = c.sla(c.register.l)
+	case TargetHL:
+		hl := c.register.getHL()
+		c.bus.WriteByte(hl, c.sla(c.bus.ReadByte(hl)))
 	default:
 		panic("Unknown target")
 	}
+	return 2
 }
 
-func (c *CPU) executeSwap(instruction Instruction) {
+func (c *CPU) executeSwap(instruction Instruction) int {
 	switch instruction.Target {
 	case TargetA:
 		c.register.a = c.swap(c.register.a)
@@ -775,9 +1119,13 @@ func (c *CPU) executeSwap(instruction Instruction) {
 		c.register.h = c.swap(c.register.h)
 	case TargetL:
 		c.register.l = c.swap(c.register.l)
+	case TargetHL:
+		hl := c.register.getHL()
+		c.bus.WriteByte(hl, c.swap(c.bus.ReadByte(hl)))
 	default:
 		panic("Unknown target")
 	}
+	return 2
 }
 
 func (c *CPU) and(value uint8) uint8 {
@@ -921,7 +1269,7 @@ func (c *CPU) swap(value uint8) uint8 {
 	return result
 }
 
-func (c *CPU) executeJP(instruction Instruction) {
+func (c *CPU) executeJP(instruction Instruction) int {
 	shouldJump := false
 	switch instruction.Jump {
 	case JumpNotZero:
@@ -940,10 +1288,12 @@ func (c *CPU) executeJP(instruction Instruction) {
 		low := uint16(c.bus.ReadByte(c.pc + 1))
 		high := uint16(c.bus.ReadByte(c.pc + 2))
 		c.pc = (high << 8) | low
+		return 4 // JP takes 4 cycles when jumping
 	}
+	return 3 // JP takes 3 cycles when not jumping
 }
 
-func (c *CPU) executeJR(instruction Instruction) {
+func (c *CPU) executeJR(instruction Instruction) int {
 	shouldJump := false
 	switch instruction.Jump {
 	case JumpNotZero:
@@ -961,13 +1311,15 @@ func (c *CPU) executeJR(instruction Instruction) {
 	if shouldJump {
 		offset := int8(c.bus.ReadByte(c.pc + 1))
 		c.pc = uint16(int32(c.pc) + int32(offset) + 2)
-	} else {
-		c.pc += 2
+		return 3 // JR takes 3 cycles when jumping
 	}
+	c.pc += 2
+	return 2 // JR takes 2 cycles when not jumping
 }
 
-func (c *CPU) executeJPI() {
+func (c *CPU) executeJPI() int {
 	c.pc = c.register.getHL()
+	return 1
 }
 
 func (c *CPU) readNextByte() uint8 {
@@ -980,11 +1332,22 @@ func (c *CPU) readNextWord() uint16 {
 	return (high << 8) | low
 }
 
-func (c *CPU) executeLD(instruction Instruction) {
+func (c *CPU) executeLD(instruction Instruction) int {
 	switch instruction.LoadType {
 	case LoadByte:
 		sourceValue := c.getLoadSourceValue(instruction.LoadSource)
 		c.setLoadTargetValue(instruction.LoadTarget, sourceValue)
+		// LD r,r = 1 cycle, LD r,d8 = 2 cycles, LD r,(HL) = 2 cycles
+		if instruction.LoadSource == LoadSourceD8 {
+			return 2
+		}
+		if instruction.LoadSource == LoadSourceHLI || instruction.LoadSource == LoadSourceHLD {
+			return 2
+		}
+		if instruction.LoadTarget == LoadTargetHL {
+			return 2
+		}
+		return 1
 	case LoadWord:
 		value := c.readNextWord()
 		switch instruction.LoadTarget {
@@ -997,19 +1360,25 @@ func (c *CPU) executeLD(instruction Instruction) {
 		case LoadTargetD16:
 			c.sp = value
 		}
+		return 3 // LD rr,nn = 3 cycles
 	case LoadAFromIndirect:
 		address := c.getIndirectAddressFromSource(instruction.LoadSource)
 		c.register.a = c.bus.ReadByte(address)
+		return 2 // LD A,(rr) = 2 cycles
 	case LoadIndirectFromA:
 		address := c.getIndirectAddress(instruction.LoadTarget)
 		c.bus.WriteByte(address, c.register.a)
+		return 2 // LD (rr),A = 2 cycles
 	case LoadAFromByteAddress:
 		address := uint16(0xFF00) + uint16(c.readNextByte())
 		c.register.a = c.bus.ReadByte(address)
+		return 3 // LDH A,(n) = 3 cycles
 	case LoadByteAddressFromA:
 		address := uint16(0xFF00) + uint16(c.readNextByte())
 		c.bus.WriteByte(address, c.register.a)
+		return 3 // LDH (n),A = 3 cycles
 	}
+	return 1
 }
 
 func (c *CPU) getLoadSourceValue(source LoadSource) uint8 {
@@ -1104,14 +1473,16 @@ func (c *CPU) getIndirectAddressFromSource(source LoadSource) uint16 {
 	}
 }
 
-func (c *CPU) executePUSH(instruction Instruction) {
+func (c *CPU) executePUSH(instruction Instruction) int {
 	value := c.getStackValue(instruction.Stack)
 	c.push(value)
+	return 4
 }
 
-func (c *CPU) executePOP(instruction Instruction) {
+func (c *CPU) executePOP(instruction Instruction) int {
 	result := c.pop()
 	c.setStackValue(instruction.Stack, result)
+	return 3
 }
 
 func (c *CPU) getStackValue(target StackTarget) uint16 {
@@ -1162,7 +1533,7 @@ func (c *CPU) pop() uint16 {
 	return (msb << 8) | lsb
 }
 
-func (c *CPU) executeCALL(instruction Instruction) {
+func (c *CPU) executeCALL(instruction Instruction) int {
 	shouldJump := c.getJumpCondition(instruction.Jump)
 	nextPC := c.pc + 3
 	if shouldJump {
@@ -1171,15 +1542,17 @@ func (c *CPU) executeCALL(instruction Instruction) {
 	} else {
 		c.pc = nextPC
 	}
+	return 6
 }
 
-func (c *CPU) executeRET(instruction Instruction) {
+func (c *CPU) executeRET(instruction Instruction) int {
 	shouldJump := c.getJumpCondition(instruction.Jump)
 	if shouldJump {
 		c.pc = c.pop()
 	} else {
 		c.pc = c.pc + 1
 	}
+	return 4
 }
 
 func (c *CPU) getJumpCondition(jump JumpTest) bool {
@@ -1199,9 +1572,41 @@ func (c *CPU) getJumpCondition(jump JumpTest) bool {
 	}
 }
 
-func (c *CPU) executeNOP() {
+func (c *CPU) executeNOP() int {
+	return 1
 }
 
-func (c *CPU) executeHALT() {
+func (c *CPU) executeHALT() int {
 	c.isHalted = true
+	return 1
+}
+
+func (c *CPU) executeDI() int {
+	c.interruptsEnabled = false
+	return 1
+}
+
+func (c *CPU) executeEI() int {
+	c.interruptsEnabled = true
+	return 1
+}
+
+func (c *CPU) SetInterruptsEnabled(enabled bool) {
+	c.interruptsEnabled = enabled
+}
+
+// CheckAndServiceInterrupts checks for pending interrupts and services them
+// Returns true if an interrupt was serviced (which adds 20 cycles)
+func (c *CPU) CheckAndServiceInterrupts() bool {
+	if !c.interruptsEnabled {
+		return false
+	}
+
+	if vector, ok := c.bus.hardware.CheckInterrupts(); ok {
+		c.interruptsEnabled = false
+		c.push(c.pc)
+		c.pc = vector
+		return true
+	}
+	return false
 }
